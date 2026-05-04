@@ -1,0 +1,1623 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# xsie2: Xephyr + xscreensaver hack rotator (Bash-only rewrite)
+# - Keeps original xsie untouched.
+# - Adds saver metadata (name + author), favorites, runtime control channel,
+#   optional overlay/title info, optional keyboard+mouse controls,
+#   and runtime resize commands.
+
+SCRIPT_NAME="$(basename "$0")"
+VERSION="0.1.0"
+
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+
+CONFIG_DIR_DEFAULT="${XDG_CONFIG_HOME}/xsie2"
+CACHE_DIR_DEFAULT="${XDG_CACHE_HOME}/xsie2"
+STATE_DIR_DEFAULT="${XDG_STATE_HOME}/xsie2"
+
+CONFIG_FILE_DEFAULT="${CONFIG_DIR_DEFAULT}/config"
+FAVORITES_FILE_DEFAULT="${CONFIG_DIR_DEFAULT}/favorites.txt"
+METADATA_CACHE_DEFAULT="${CACHE_DIR_DEFAULT}/metadata.tsv"
+
+HACKS_DIR_DEFAULT="/usr/lib/xscreensaver"
+METADATA_DIR_DEFAULT="/usr/share/xscreensaver/config"
+
+usage_main() {
+  cat <<EOF
+${SCRIPT_NAME} v${VERSION}
+
+Usage:
+  ${SCRIPT_NAME} run [options] [-- Xephyr args...]
+  ${SCRIPT_NAME} list [--favorites]
+  ${SCRIPT_NAME} info [HACK]
+  ${SCRIPT_NAME} fav add|remove|toggle|list|clear [HACK|current]
+  ${SCRIPT_NAME} ctl [--session ID] [--display :N] <command...>
+  ${SCRIPT_NAME} sessions
+  ${SCRIPT_NAME} help
+
+Run options:
+  --width N                  Default 300
+  --height N                 Default 300
+  --screen WxH               Overrides width/height
+  --duration SEC             Seconds per saver (default 10)
+  --display :N               Force display (optional)
+  --display-min N            Default 20
+  --display-max N            Default 99
+  --mode MODE                random|sequential|favorites|mixed (default random)
+  --mixed-weight PERCENT     Favorites weight in mixed mode (default 70)
+  --overlay on|off           In-window overlay toggle (default on)
+  --overlay-tool TOOL        auto|yad|dzen2|zenity (default auto)
+  --overlay-timeout SEC      Overlay lifetime (default 2)
+  --overlay-position POS     cursor|top-left|top-right|bottom-left|bottom-right
+  --overlay-bg COLOR         Overlay background (default #101010)
+  --overlay-fg COLOR         Overlay foreground (default #f2f2f2)
+  --overlay-font FONT        Overlay font (default monospace-11)
+  --overlay-width PX         Overlay width (default 640)
+  --overlay-height PX        Overlay height (default 28)
+  --overlay-follow-cursor on|off (default on)
+  --title-info on|off        Update Xephyr title with saver+author (default on)
+  --keybinds on|off          Keyboard shortcuts (default off)
+  --mouse-controls on|off    Mouse shortcuts (default off)
+  --click-skip on|off        Left click => next (default on)
+  --cursor visible|hidden    Cursor mode (default visible)
+  --resizeable on|off        Xephyr resizeable flag (default on)
+  --once                     Run one saver cycle and exit
+  --seed N                   Seed Bash RANDOM
+  --hacks-dir PATH           Default ${HACKS_DIR_DEFAULT}
+  --metadata-dir PATH        Default ${METADATA_DIR_DEFAULT}
+  --config-dir PATH          Default ${CONFIG_DIR_DEFAULT}
+  --cache-dir PATH           Default ${CACHE_DIR_DEFAULT}
+  --state-dir PATH           Default ${STATE_DIR_DEFAULT}
+  --help
+
+Runtime control commands (use with: ${SCRIPT_NAME} ctl ...):
+  next
+  prev
+  pause
+  resume
+  toggle-pause
+  resize WxH
+  duration N
+  mode random|sequential|favorites|mixed
+  overlay on|off
+  title on|off
+  info
+  favorite add|remove|toggle current|HACK
+  quit
+
+Keyboard shortcuts (when --keybinds on):
+  n next, p prev, f favorite toggle current, i info,
+  space pause/resume, + duration+1, - duration-1, q quit
+
+Mouse shortcuts (when --mouse-controls on):
+  left next, middle favorite toggle current, right pause/resume,
+  wheel up duration+1, wheel down duration-1
+EOF
+}
+
+log() {
+  printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
+}
+
+warn() {
+  printf '%s: %s\n' "${SCRIPT_NAME}" "$*" >&2
+}
+
+die() {
+  warn "$*"
+  exit 1
+}
+
+ensure_dir() {
+  local d="$1"
+  mkdir -p "$d"
+}
+
+trim() {
+  local s="$1"
+  s="${s#${s%%[![:space:]]*}}"
+  s="${s%${s##*[![:space:]]}}"
+  printf '%s' "$s"
+}
+
+is_int() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+is_display() {
+  [[ "$1" =~ ^:[0-9]+$ ]]
+}
+
+to_bool() {
+  case "$1" in
+    1|on|true|yes|enable|enabled) echo 1 ;;
+    0|off|false|no|disable|disabled) echo 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+cmd_exists() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+# -------- Global runtime state (run command) --------
+CONFIG_DIR="${CONFIG_DIR_DEFAULT}"
+CACHE_DIR="${CACHE_DIR_DEFAULT}"
+STATE_DIR="${STATE_DIR_DEFAULT}"
+
+CONFIG_FILE="${CONFIG_FILE_DEFAULT}"
+FAVORITES_FILE="${FAVORITES_FILE_DEFAULT}"
+METADATA_CACHE="${METADATA_CACHE_DEFAULT}"
+
+HACKS_DIR="${HACKS_DIR_DEFAULT}"
+METADATA_DIR="${METADATA_DIR_DEFAULT}"
+
+WIDTH=300
+HEIGHT=300
+SCREEN=""
+DURATION=10
+DISPLAY_FIXED=""
+DISPLAY_MIN=20
+DISPLAY_MAX=99
+MODE="random"
+MIXED_WEIGHT=70
+
+OVERLAY=1
+OVERLAY_TOOL="auto"
+OVERLAY_TIMEOUT=2
+OVERLAY_POSITION="cursor"
+OVERLAY_BG="#101010"
+OVERLAY_FG="#f2f2f2"
+OVERLAY_FONT="monospace-11"
+OVERLAY_WIDTH=640
+OVERLAY_HEIGHT=28
+OVERLAY_FOLLOW_CURSOR=1
+TITLE_INFO=1
+KEYBINDS=0
+MOUSE_CONTROLS=0
+CLICK_SKIP=1
+CURSOR_MODE="visible"
+RESIZEABLE=1
+RUN_ONCE=0
+SEED=""
+
+declare -a EXTRA_XEPHYR_ARGS=()
+
+declare -a HACK_IDS=()
+declare -A HACK_LABEL=()
+declare -A HACK_AUTHOR=()
+declare -A HACK_EXISTS=()
+
+declare -a SESSION_FAVORITES=()
+
+SESSION_ID=""
+SESSION_DIR=""
+SESSION_FIFO=""
+SESSION_STATE_FILE=""
+SESSION_LOG_FILE=""
+
+HOST_DISPLAY="${DISPLAY:-}"
+CURRENT_DISPLAY=""
+LOCK_DIR=""
+
+XEPHYR_PID=""
+XEPHYR_WID=""
+HACK_PID=""
+INPUT_WATCHER_PID=""
+OVERLAY_PID=""
+
+RUNNING=1
+PAUSED=0
+NEXT_REQUESTED=0
+RESTART_XEPHYR=0
+FORCED_HACK=""
+CURRENT_HACK=""
+PREV_HACK=""
+SEQUENTIAL_INDEX=0
+
+OVERLAY_TOOL_RESOLVED=""
+
+# FD used to keep FIFO open and non-blocking for writers.
+FIFO_FD=3
+
+save_session_state() {
+  [[ -n "$SESSION_STATE_FILE" ]] || return 0
+  local current_label=""
+  local current_author=""
+
+  if [[ -n "$CURRENT_HACK" && -n "${HACK_LABEL[$CURRENT_HACK]:-}" ]]; then
+    current_label="${HACK_LABEL[$CURRENT_HACK]}"
+  fi
+  if [[ -n "$CURRENT_HACK" && -n "${HACK_AUTHOR[$CURRENT_HACK]:-}" ]]; then
+    current_author="${HACK_AUTHOR[$CURRENT_HACK]}"
+  fi
+
+  cat >"$SESSION_STATE_FILE" <<EOF
+session_id=${SESSION_ID}
+display=${CURRENT_DISPLAY}
+screen=${SCREEN}
+duration=${DURATION}
+mode=${MODE}
+mixed_weight=${MIXED_WEIGHT}
+overlay=${OVERLAY}
+overlay_position=${OVERLAY_POSITION}
+overlay_tool=${OVERLAY_TOOL_RESOLVED}
+overlay_bg=${OVERLAY_BG}
+overlay_fg=${OVERLAY_FG}
+overlay_font=$(printf '%s' "${OVERLAY_FONT}" | tr '\n' ' ')
+overlay_width=${OVERLAY_WIDTH}
+overlay_height=${OVERLAY_HEIGHT}
+title_info=${TITLE_INFO}
+paused=${PAUSED}
+current_hack=${CURRENT_HACK}
+current_label=$(printf '%s' "$current_label" | tr '\n' ' ')
+current_author=$(printf '%s' "$current_author" | tr '\n' ' ')
+xephyr_pid=${XEPHYR_PID}
+xephyr_wid=${XEPHYR_WID}
+main_pid=$$
+fifo=${SESSION_FIFO}
+favorites_file=${FAVORITES_FILE}
+EOF
+}
+
+choose_overlay_tool() {
+  if [[ "$OVERLAY_TOOL" != "auto" ]]; then
+    OVERLAY_TOOL_RESOLVED="$OVERLAY_TOOL"
+    return
+  fi
+  if cmd_exists dzen2; then
+    OVERLAY_TOOL_RESOLVED="dzen2"
+    return
+  fi
+  if cmd_exists yad; then
+    OVERLAY_TOOL_RESOLVED="yad"
+    return
+  fi
+  if cmd_exists zenity; then
+    OVERLAY_TOOL_RESOLVED="zenity"
+    return
+  fi
+  OVERLAY_TOOL_RESOLVED="none"
+}
+
+metadata_extract_label() {
+  local xml="$1"
+  local out=""
+  if cmd_exists xmlstarlet; then
+    out="$(xmlstarlet sel -T -t -v '/screensaver/@_label' "$xml" 2>/dev/null || true)"
+  fi
+  if [[ -z "$out" ]]; then
+    out="$(sed -nE 's/.*_label="([^"]+)".*/\1/p' "$xml" | head -n1 || true)"
+  fi
+  printf '%s' "$(trim "$out")"
+}
+
+metadata_extract_author() {
+  local xml="$1"
+  local desc=""
+  local author=""
+
+  if cmd_exists xmlstarlet; then
+    desc="$(xmlstarlet sel -T -t -v 'normalize-space(/screensaver/_description)' "$xml" 2>/dev/null || true)"
+  fi
+  if [[ -z "$desc" ]]; then
+    desc="$(awk '/<_description>/{flag=1;next}/<\/_description>/{flag=0}flag' "$xml" 2>/dev/null | tr '\n' ' ' || true)"
+    desc="$(printf '%s' "$desc" | sed -E 's/<[^>]+>/ /g; s/[[:space:]]+/ /g')"
+  fi
+
+  # Common xscreensaver pattern: "Written by NAME; YEAR."
+  author="$(printf '%s' "$desc" | sed -nE 's/.*[Ww]ritten[[:space:]]+by[[:space:]]+([^;]+);.*/\1/p' | head -n1 || true)"
+  author="$(trim "$author")"
+
+  if [[ -z "$author" ]]; then
+    printf '%s' "Autor desconocido"
+  else
+    printf '%s' "$author"
+  fi
+}
+
+build_metadata_cache() {
+  ensure_dir "$CACHE_DIR"
+
+  local tmp
+  tmp="$(mktemp "${CACHE_DIR}/metadata.XXXXXX")"
+
+  local xml id bin label author
+  shopt -s nullglob
+  for xml in "$METADATA_DIR"/*.xml; do
+    id="$(basename "$xml" .xml)"
+    bin="${HACKS_DIR}/${id}"
+    [[ -x "$bin" ]] || continue
+
+    label="$(metadata_extract_label "$xml")"
+    [[ -n "$label" ]] || label="$id"
+    author="$(metadata_extract_author "$xml")"
+
+    printf '%s\t%s\t%s\n' "$id" "$label" "$author" >>"$tmp"
+  done
+  shopt -u nullglob
+
+  mv "$tmp" "$METADATA_CACHE"
+}
+
+load_catalog() {
+  HACK_IDS=()
+  HACK_LABEL=()
+  HACK_AUTHOR=()
+  HACK_EXISTS=()
+
+  [[ -d "$HACKS_DIR" ]] || die "Hacks dir no existe: $HACKS_DIR"
+  [[ -d "$METADATA_DIR" ]] || die "Metadata dir no existe: $METADATA_DIR"
+
+  build_metadata_cache
+
+  local id label author
+  while IFS=$'\t' read -r id label author; do
+    [[ -n "$id" ]] || continue
+    HACK_IDS+=("$id")
+    HACK_LABEL["$id"]="$label"
+    HACK_AUTHOR["$id"]="$author"
+    HACK_EXISTS["$id"]=1
+  done <"$METADATA_CACHE"
+
+  ((${#HACK_IDS[@]} > 0)) || die "No se encontraron hacks válidos en $METADATA_DIR"
+}
+
+load_favorites_array() {
+  SESSION_FAVORITES=()
+  [[ -f "$FAVORITES_FILE" ]] || return 0
+
+  local line v
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    v="$(trim "$line")"
+    [[ -n "$v" ]] || continue
+    [[ "$v" =~ ^# ]] && continue
+    if [[ -n "${HACK_EXISTS[$v]:-}" ]]; then
+      SESSION_FAVORITES+=("$v")
+    fi
+  done <"$FAVORITES_FILE"
+}
+
+favorite_has() {
+  local target="$1"
+  [[ -f "$FAVORITES_FILE" ]] || return 1
+  grep -Fxq -- "$target" "$FAVORITES_FILE"
+}
+
+favorite_add() {
+  local target="$1"
+  [[ -n "${HACK_EXISTS[$target]:-}" ]] || die "Hack inválido para favoritos: $target"
+
+  ensure_dir "$CONFIG_DIR"
+  touch "$FAVORITES_FILE"
+
+  if favorite_has "$target"; then
+    return 0
+  fi
+
+  printf '%s\n' "$target" >>"$FAVORITES_FILE"
+}
+
+favorite_remove() {
+  local target="$1"
+  [[ -f "$FAVORITES_FILE" ]] || return 0
+
+  local tmp
+  tmp="$(mktemp "${CONFIG_DIR}/favorites.XXXXXX")"
+  grep -Fxv -- "$target" "$FAVORITES_FILE" >"$tmp" || true
+  mv "$tmp" "$FAVORITES_FILE"
+}
+
+favorite_toggle() {
+  local target="$1"
+  if favorite_has "$target"; then
+    favorite_remove "$target"
+  else
+    favorite_add "$target"
+  fi
+}
+
+favorite_clear() {
+  ensure_dir "$CONFIG_DIR"
+  : >"$FAVORITES_FILE"
+}
+
+print_hack_line() {
+  local id="$1"
+  local mark=" "
+  if favorite_has "$id"; then
+    mark="*"
+  fi
+  printf '%s %s\t%s\t%s\n' "$mark" "$id" "${HACK_LABEL[$id]}" "${HACK_AUTHOR[$id]}"
+}
+
+list_hacks_cmd() {
+  local only_favorites=0
+  while (($#)); do
+    case "$1" in
+      --favorites) only_favorites=1 ;;
+      --help|-h)
+        cat <<EOF
+Usage: ${SCRIPT_NAME} list [--favorites]
+EOF
+        return 0
+        ;;
+      *) die "Opción desconocida para list: $1" ;;
+    esac
+    shift
+  done
+
+  load_catalog
+  ensure_dir "$CONFIG_DIR"
+
+  local id
+  for id in "${HACK_IDS[@]}"; do
+    if (( only_favorites == 1 )) && ! favorite_has "$id"; then
+      continue
+    fi
+    print_hack_line "$id"
+  done
+}
+
+info_cmd() {
+  load_catalog
+  local target="${1:-}"
+
+  if [[ -z "$target" ]]; then
+    local cur="${STATE_DIR_DEFAULT}/current/state.env"
+    if [[ -f "$cur" ]]; then
+      cat "$cur"
+      return 0
+    fi
+    die "No hay sesión activa y no se indicó hack"
+  fi
+
+  [[ -n "${HACK_EXISTS[$target]:-}" ]] || die "Hack no encontrado: $target"
+  printf 'id=%s\nlabel=%s\nauthor=%s\nfavorite=%s\n' \
+    "$target" "${HACK_LABEL[$target]}" "${HACK_AUTHOR[$target]}" \
+    "$(favorite_has "$target" && echo yes || echo no)"
+}
+
+sessions_cmd() {
+  local base="${STATE_DIR_DEFAULT}/sessions"
+  [[ -d "$base" ]] || { echo "(sin sesiones)"; return 0; }
+
+  local d
+  shopt -s nullglob
+  for d in "$base"/*; do
+    [[ -d "$d" ]] || continue
+    printf '%s\n' "$(basename "$d")"
+    if [[ -f "$d/state.env" ]]; then
+      sed -n '1,5p' "$d/state.env" | sed 's/^/  /'
+    fi
+  done
+  shopt -u nullglob
+}
+
+resolve_session_dir_for_ctl() {
+  local req_session="$1"
+  local req_display="$2"
+  local base="${STATE_DIR_DEFAULT}/sessions"
+  local retries=25
+
+  if [[ -n "$req_session" ]]; then
+    [[ -d "$base/$req_session" ]] || die "Sesión no encontrada: $req_session"
+    printf '%s' "$base/$req_session"
+    return 0
+  fi
+
+  if [[ -n "$req_display" ]]; then
+    local d
+    shopt -s nullglob
+    for d in "$base"/*; do
+      [[ -f "$d/state.env" ]] || continue
+      if grep -q "^display=${req_display}$" "$d/state.env"; then
+        shopt -u nullglob
+        printf '%s' "$d"
+        return 0
+      fi
+    done
+    shopt -u nullglob
+    die "No existe sesión para display ${req_display}"
+  fi
+
+  while (( retries > 0 )); do
+    if [[ -L "${STATE_DIR_DEFAULT}/current" ]]; then
+      local cur
+      cur="$(readlink -f "${STATE_DIR_DEFAULT}/current" 2>/dev/null || true)"
+      if [[ -n "$cur" && -p "$cur/cmd.fifo" ]]; then
+        printf '%s' "$cur"
+        return 0
+      fi
+    fi
+
+    # Fallback: pick most recently updated session with a live FIFO.
+    local latest=""
+    local d
+    shopt -s nullglob
+    for d in "$base"/*; do
+      [[ -d "$d" && -p "$d/cmd.fifo" ]] || continue
+      latest="$d"
+    done
+    shopt -u nullglob
+    if [[ -n "$latest" ]]; then
+      printf '%s' "$latest"
+      return 0
+    fi
+
+    sleep 0.2
+    ((retries--))
+  done
+
+  die "No hay sesión activa (usa --session o --display)"
+}
+
+ctl_cmd() {
+  local req_session=""
+  local req_display=""
+
+  while (($#)); do
+    case "$1" in
+      --session)
+        [[ $# -ge 2 ]] || die "--session requiere ID"
+        req_session="$2"
+        shift 2
+        ;;
+      --display)
+        [[ $# -ge 2 ]] || die "--display requiere :N"
+        req_display="$2"
+        shift 2
+        ;;
+      --help|-h)
+        cat <<EOF
+Usage: ${SCRIPT_NAME} ctl [--session ID] [--display :N] <command...>
+EOF
+        return 0
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  (($# > 0)) || die "ctl requiere un comando"
+
+  local session_dir
+  session_dir="$(resolve_session_dir_for_ctl "$req_session" "$req_display")"
+  local fifo="${session_dir}/cmd.fifo"
+  [[ -p "$fifo" ]] || die "FIFO no disponible en sesión"
+
+  local payload="$*"
+  timeout 2 bash -lc 'printf "%s\n" "$2" > "$1"' _ "$fifo" "$payload" \
+    || die "No se pudo enviar comando a la sesión"
+}
+
+fav_cmd() {
+  local sub="${1:-}"
+  shift || true
+
+  load_catalog
+  ensure_dir "$CONFIG_DIR"
+  touch "$FAVORITES_FILE"
+
+  case "$sub" in
+    add)
+      [[ $# -ge 1 ]] || die "fav add requiere HACK"
+      favorite_add "$1"
+      ;;
+    remove|rm|del)
+      [[ $# -ge 1 ]] || die "fav remove requiere HACK"
+      favorite_remove "$1"
+      ;;
+    toggle)
+      [[ $# -ge 1 ]] || die "fav toggle requiere HACK"
+      favorite_toggle "$1"
+      ;;
+    list|ls)
+      local id
+      for id in "${HACK_IDS[@]}"; do
+        if favorite_has "$id"; then
+          print_hack_line "$id"
+        fi
+      done
+      ;;
+    clear)
+      favorite_clear
+      ;;
+    ""|help|-h|--help)
+      cat <<EOF
+Usage: ${SCRIPT_NAME} fav add|remove|toggle|list|clear [HACK]
+EOF
+      ;;
+    *) die "Subcomando fav desconocido: $sub" ;;
+  esac
+}
+
+reserve_display() {
+  local n candidate_lock socket
+
+  if [[ -n "$DISPLAY_FIXED" ]]; then
+    is_display "$DISPLAY_FIXED" || die "Formato display inválido: $DISPLAY_FIXED"
+    n="${DISPLAY_FIXED#:}"
+    candidate_lock="/tmp/xephyr-display-${n}.lock"
+    socket="/tmp/.X11-unix/X${n}"
+
+    if [[ -d "$candidate_lock" && ! -S "$socket" ]]; then
+      rmdir "$candidate_lock" 2>/dev/null || true
+    fi
+    mkdir "$candidate_lock" 2>/dev/null || die "Display ${DISPLAY_FIXED} no disponible"
+    if [[ -S "$socket" ]]; then
+      rmdir "$candidate_lock" 2>/dev/null || true
+      die "Display ${DISPLAY_FIXED} ya está ocupado"
+    fi
+
+    LOCK_DIR="$candidate_lock"
+    CURRENT_DISPLAY="$DISPLAY_FIXED"
+    return 0
+  fi
+
+  for ((n=DISPLAY_MIN; n<=DISPLAY_MAX; n++)); do
+    candidate_lock="/tmp/xephyr-display-${n}.lock"
+    socket="/tmp/.X11-unix/X${n}"
+
+    if [[ -d "$candidate_lock" && ! -S "$socket" ]]; then
+      rmdir "$candidate_lock" 2>/dev/null || true
+    fi
+
+    if mkdir "$candidate_lock" 2>/dev/null; then
+      if [[ -S "$socket" ]]; then
+        rmdir "$candidate_lock" 2>/dev/null || true
+        continue
+      fi
+      LOCK_DIR="$candidate_lock"
+      CURRENT_DISPLAY=":${n}"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+wait_display_ready() {
+  local tries=60
+  while ((tries > 0)); do
+    if DISPLAY="$CURRENT_DISPLAY" xdpyinfo >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+    ((tries--))
+  done
+  return 1
+}
+
+find_xephyr_window_id() {
+  XEPHYR_WID=""
+  [[ -n "$HOST_DISPLAY" ]] || return 0
+  cmd_exists xdotool || return 0
+
+  XEPHYR_WID="$(DISPLAY="$HOST_DISPLAY" xdotool search --all --pid "$XEPHYR_PID" 2>/dev/null | head -n1 || true)"
+}
+
+stop_overlay() {
+  if [[ -n "$OVERLAY_PID" ]]; then
+    kill "$OVERLAY_PID" 2>/dev/null || true
+    wait "$OVERLAY_PID" 2>/dev/null || true
+    OVERLAY_PID=""
+  fi
+}
+
+overlay_xy() {
+  # Default top-left with small margin.
+  local x=12
+  local y=12
+  local sw sh
+  sw="${SCREEN%x*}"
+  sh="${SCREEN#*x}"
+
+  case "$OVERLAY_POSITION" in
+    top-left)
+      x=12; y=12
+      ;;
+    top-right)
+      x=$((sw - OVERLAY_WIDTH - 12)); y=12
+      ;;
+    bottom-left)
+      x=12; y=$((sh - OVERLAY_HEIGHT - 12))
+      ;;
+    bottom-right)
+      x=$((sw - OVERLAY_WIDTH - 12)); y=$((sh - OVERLAY_HEIGHT - 12))
+      ;;
+    cursor)
+      ;;
+    *)
+      ;;
+  esac
+
+  if [[ "$OVERLAY_POSITION" == "cursor" ]] && (( OVERLAY_FOLLOW_CURSOR == 1 )) && cmd_exists xdotool; then
+    local out X Y
+    out="$(DISPLAY="$CURRENT_DISPLAY" xdotool getmouselocation --shell 2>/dev/null || true)"
+    X="$(printf '%s\n' "$out" | sed -nE 's/^X=([0-9]+)$/\1/p' | head -n1)"
+    Y="$(printf '%s\n' "$out" | sed -nE 's/^Y=([0-9]+)$/\1/p' | head -n1)"
+    if [[ -n "$X" && -n "$Y" ]]; then
+      x=$((X + 12))
+      y=$((Y + 12))
+    fi
+  fi
+
+  (( x < 0 )) && x=0
+  (( y < 0 )) && y=0
+
+  printf '%s %s' "$x" "$y"
+}
+
+show_overlay() {
+  (( OVERLAY == 1 )) || return 0
+  [[ "$OVERLAY_TOOL_RESOLVED" != "none" ]] || return 0
+
+  local label="$1"
+  local author="$2"
+  local mark=""
+  if favorite_has "$CURRENT_HACK"; then
+    mark="* "
+  fi
+  local text
+  text="${mark}${label}  •  ${author}"
+
+  stop_overlay
+
+  local xy x y
+  xy="$(overlay_xy)"
+  x="${xy%% *}"
+  y="${xy##* }"
+
+  case "$OVERLAY_TOOL_RESOLVED" in
+    yad)
+      DISPLAY="$CURRENT_DISPLAY" yad --undecorated --on-top --skip-taskbar --sticky \
+        --no-buttons --timeout="$OVERLAY_TIMEOUT" \
+        --text="$text" --width="$OVERLAY_WIDTH" --height="$OVERLAY_HEIGHT" \
+        --geometry="+${x}+${y}" >/dev/null 2>&1 &
+      OVERLAY_PID=$!
+      ;;
+    dzen2)
+      printf '%s\n' "$text" | DISPLAY="$CURRENT_DISPLAY" dzen2 \
+        -x "$x" -y "$y" -w "$OVERLAY_WIDTH" -h "$OVERLAY_HEIGHT" \
+        -fg "$OVERLAY_FG" -bg "$OVERLAY_BG" -fn "$OVERLAY_FONT" \
+        -ta l -p "$OVERLAY_TIMEOUT" >/dev/null 2>&1 &
+      OVERLAY_PID=$!
+      ;;
+    zenity)
+      DISPLAY="$CURRENT_DISPLAY" zenity --info --no-wrap --text="$text" \
+        --title="xsie2" --timeout="$OVERLAY_TIMEOUT" >/dev/null 2>&1 &
+      OVERLAY_PID=$!
+      ;;
+    *)
+      ;;
+  esac
+}
+
+update_title() {
+  (( TITLE_INFO == 1 )) || return 0
+  [[ -n "$XEPHYR_WID" ]] || return 0
+  cmd_exists xdotool || return 0
+
+  local label="$1"
+  local author="$2"
+  local mark=""
+  if favorite_has "$CURRENT_HACK"; then
+    mark="* "
+  fi
+  local title
+  title="xsie2 ${CURRENT_DISPLAY} | ${mark}${label} — ${author}"
+  DISPLAY="$HOST_DISPLAY" xdotool set_window --name "$title" "$XEPHYR_WID" >/dev/null 2>&1 || true
+}
+
+stop_hack() {
+  if [[ -n "$HACK_PID" ]]; then
+    kill -- "-${HACK_PID}" 2>/dev/null || kill "$HACK_PID" 2>/dev/null || true
+    wait "$HACK_PID" 2>/dev/null || true
+    HACK_PID=""
+  fi
+}
+
+start_hack() {
+  local hack="$1"
+  local bin="${HACKS_DIR}/${hack}"
+  [[ -x "$bin" ]] || die "Hack no ejecutable: $hack"
+
+  # Launch as process group leader for better cleanup.
+  DISPLAY="$CURRENT_DISPLAY" PATH="${HACKS_DIR}:${PATH}" setsid "$bin" -root >/dev/null 2>&1 &
+  HACK_PID=$!
+
+  CURRENT_HACK="$hack"
+  local label="${HACK_LABEL[$hack]:-$hack}"
+  local author="${HACK_AUTHOR[$hack]:-Autor desconocido}"
+
+  log "hack: ${hack} | ${label} | ${author}"
+  update_title "$label" "$author"
+  show_overlay "$label" "$author"
+  save_session_state
+}
+
+start_input_watcher() {
+  [[ -n "$SESSION_FIFO" ]] || return 0
+  if (( KEYBINDS == 0 && MOUSE_CONTROLS == 0 && CLICK_SKIP == 0 )); then
+    return 0
+  fi
+
+  (
+    DISPLAY="$CURRENT_DISPLAY" stdbuf -oL -eL xev -root -event keyboard -event button 2>/dev/null \
+      | awk '
+          /KeyPress event/ { key=1; next }
+          key && /keysym/ {
+            if (match($0, /\), ([^), ]+)/, m)) {
+              print "KEY " m[1]
+              fflush()
+            }
+            key=0
+            next
+          }
+          /ButtonPress event/ { btn=1; next }
+          btn && /button [0-9]+/ {
+            if (match($0, /button ([0-9]+)/, b)) {
+              print "BTN " b[1]
+              fflush()
+            }
+            btn=0
+            next
+          }
+        ' \
+      | while IFS=' ' read -r kind val; do
+          cmd=""
+          if [[ "$kind" == "KEY" ]] && (( KEYBINDS == 1 )); then
+            case "$val" in
+              n|N) cmd="next" ;;
+              p|P) cmd="prev" ;;
+              f|F) cmd="favorite toggle current" ;;
+              i|I) cmd="info" ;;
+              space) cmd="toggle-pause" ;;
+              plus|equal) cmd="duration +1" ;;
+              minus) cmd="duration -1" ;;
+              q|Q|Escape) cmd="quit" ;;
+            esac
+          fi
+
+          if [[ "$kind" == "BTN" ]]; then
+            case "$val" in
+              1)
+                if (( MOUSE_CONTROLS == 1 || CLICK_SKIP == 1 )); then
+                  cmd="next"
+                fi
+                ;;
+              2)
+                if (( MOUSE_CONTROLS == 1 )); then
+                  cmd="favorite toggle current"
+                fi
+                ;;
+              3)
+                if (( MOUSE_CONTROLS == 1 )); then
+                  cmd="toggle-pause"
+                fi
+                ;;
+              4)
+                if (( MOUSE_CONTROLS == 1 )); then
+                  cmd="duration +1"
+                fi
+                ;;
+              5)
+                if (( MOUSE_CONTROLS == 1 )); then
+                  cmd="duration -1"
+                fi
+                ;;
+            esac
+          fi
+
+          if [[ -n "$cmd" ]]; then
+            printf '%s\n' "$cmd" >"$SESSION_FIFO"
+          fi
+        done
+  ) &
+  INPUT_WATCHER_PID=$!
+}
+
+stop_input_watcher() {
+  if [[ -n "$INPUT_WATCHER_PID" ]]; then
+    kill "$INPUT_WATCHER_PID" 2>/dev/null || true
+    wait "$INPUT_WATCHER_PID" 2>/dev/null || true
+    INPUT_WATCHER_PID=""
+  fi
+}
+
+start_xephyr() {
+  local args=()
+  args+=("$CURRENT_DISPLAY")
+  args+=(-screen "$SCREEN" -ac -br -noreset -glamor)
+
+  if (( RESIZEABLE == 1 )); then
+    args+=(-resizeable)
+  fi
+  if [[ "$CURSOR_MODE" == "hidden" ]]; then
+    args+=(-nocursor)
+  fi
+
+  if ((${#EXTRA_XEPHYR_ARGS[@]} > 0)); then
+    args+=("${EXTRA_XEPHYR_ARGS[@]}")
+  fi
+
+  Xephyr "${args[@]}" >/dev/null 2>&1 &
+  XEPHYR_PID=$!
+
+  wait_display_ready || die "Xephyr no respondió en ${CURRENT_DISPLAY}"
+  find_xephyr_window_id
+  choose_overlay_tool
+  start_input_watcher
+}
+
+stop_xephyr() {
+  stop_input_watcher
+  stop_overlay
+  stop_hack
+
+  if [[ -n "$XEPHYR_PID" ]]; then
+    kill "$XEPHYR_PID" 2>/dev/null || true
+    wait "$XEPHYR_PID" 2>/dev/null || true
+    XEPHYR_PID=""
+  fi
+
+  XEPHYR_WID=""
+}
+
+cleanup_all() {
+  stop_xephyr
+
+  if [[ -n "$SESSION_DIR" ]]; then
+    rm -f "${SESSION_DIR}/cmd.fifo" 2>/dev/null || true
+  fi
+
+  if [[ -L "${STATE_DIR}/current" ]]; then
+    local cur
+    cur="$(readlink -f "${STATE_DIR}/current" 2>/dev/null || true)"
+    if [[ "$cur" == "$SESSION_DIR" ]]; then
+      rm -f "${STATE_DIR}/current" 2>/dev/null || true
+    fi
+  fi
+
+  if [[ -n "$LOCK_DIR" ]]; then
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    LOCK_DIR=""
+  fi
+}
+
+trap_run_cleanup() {
+  RUNNING=0
+  cleanup_all
+}
+
+apply_resize_runtime() {
+  local new_screen="$1"
+  local w="${new_screen%x*}"
+  local h="${new_screen#*x}"
+
+  SCREEN="$new_screen"
+
+  local resized=0
+
+  if [[ -n "$XEPHYR_WID" ]] && cmd_exists xdotool && [[ -n "$HOST_DISPLAY" ]]; then
+    if DISPLAY="$HOST_DISPLAY" xdotool windowsize "$XEPHYR_WID" "$w" "$h" >/dev/null 2>&1; then
+      resized=1
+    fi
+  fi
+
+  if cmd_exists xrandr; then
+    if DISPLAY="$CURRENT_DISPLAY" xrandr -s "$new_screen" >/dev/null 2>&1; then
+      resized=1
+    fi
+  fi
+
+  if (( resized == 0 )); then
+    RESTART_XEPHYR=1
+  fi
+
+  save_session_state
+}
+
+handle_runtime_command() {
+  local line="$1"
+  local cmd=""
+  local a1=""
+  local a2=""
+
+  read -r cmd a1 a2 <<<"$line"
+  [[ -n "$cmd" ]] || return 0
+
+  case "$cmd" in
+    next)
+      NEXT_REQUESTED=1
+      ;;
+    prev)
+      if [[ -n "$PREV_HACK" ]]; then
+        FORCED_HACK="$PREV_HACK"
+        NEXT_REQUESTED=1
+      fi
+      ;;
+    pause)
+      PAUSED=1
+      save_session_state
+      ;;
+    resume)
+      PAUSED=0
+      save_session_state
+      ;;
+    toggle-pause)
+      if (( PAUSED == 1 )); then
+        PAUSED=0
+      else
+        PAUSED=1
+      fi
+      save_session_state
+      ;;
+    quit)
+      RUNNING=0
+      ;;
+    resize)
+      [[ "$a1" =~ ^[0-9]+x[0-9]+$ ]] || { warn "resize inválido: $a1"; return 0; }
+      apply_resize_runtime "$a1"
+      ;;
+    duration)
+      if [[ "$a1" == "+1" ]]; then
+        DURATION=$((DURATION + 1))
+      elif [[ "$a1" == "-1" ]]; then
+        (( DURATION > 1 )) && DURATION=$((DURATION - 1))
+      elif is_int "$a1"; then
+        (( a1 > 0 )) || { warn "duration debe ser > 0"; return 0; }
+        DURATION="$a1"
+      else
+        warn "duration inválido: $a1"
+      fi
+      save_session_state
+      ;;
+    mode)
+      case "$a1" in
+        random|sequential|favorites|mixed)
+          MODE="$a1"
+          load_favorites_array
+          save_session_state
+          NEXT_REQUESTED=1
+          ;;
+        *) warn "mode inválido: $a1" ;;
+      esac
+      ;;
+    overlay)
+      case "$a1" in
+        on) OVERLAY=1 ;;
+        off) OVERLAY=0; stop_overlay ;;
+        *) warn "overlay espera on|off" ;;
+      esac
+      save_session_state
+      ;;
+    title)
+      case "$a1" in
+        on) TITLE_INFO=1 ;;
+        off) TITLE_INFO=0 ;;
+        *) warn "title espera on|off" ;;
+      esac
+      save_session_state
+      ;;
+    info)
+      if [[ -n "$CURRENT_HACK" ]]; then
+        local label="${HACK_LABEL[$CURRENT_HACK]:-$CURRENT_HACK}"
+        local author="${HACK_AUTHOR[$CURRENT_HACK]:-Autor desconocido}"
+        log "info: ${CURRENT_HACK} | ${label} | ${author}"
+        show_overlay "$label" "$author"
+        update_title "$label" "$author"
+      fi
+      ;;
+    favorite|fav)
+      case "$a1" in
+        add)
+          local t="$a2"
+          [[ "$t" == "current" || -z "$t" ]] && t="$CURRENT_HACK"
+          [[ -n "$t" ]] || return 0
+          favorite_add "$t" || true
+          load_favorites_array
+          ;;
+        remove|rm|del)
+          local t="$a2"
+          [[ "$t" == "current" || -z "$t" ]] && t="$CURRENT_HACK"
+          [[ -n "$t" ]] || return 0
+          favorite_remove "$t" || true
+          load_favorites_array
+          ;;
+        toggle)
+          local t="$a2"
+          [[ "$t" == "current" || -z "$t" ]] && t="$CURRENT_HACK"
+          [[ -n "$t" ]] || return 0
+          favorite_toggle "$t" || true
+          load_favorites_array
+          ;;
+        list)
+          local id
+          for id in "${SESSION_FAVORITES[@]}"; do
+            log "fav: $id"
+          done
+          ;;
+        *) warn "favorite comando no válido" ;;
+      esac
+      save_session_state
+      ;;
+    *)
+      warn "comando runtime desconocido: $line"
+      ;;
+  esac
+}
+
+drain_fifo_commands() {
+  local line
+  while read -r -t 0.02 line <&${FIFO_FD}; do
+    handle_runtime_command "$line"
+  done
+}
+
+pick_random_from_array() {
+  local -n arr_ref=$1
+  local count="${#arr_ref[@]}"
+  if ((count == 0)); then
+    printf '%s' ""
+    return
+  fi
+  printf '%s' "${arr_ref[RANDOM % count]}"
+}
+
+select_next_hack() {
+  local choice=""
+  local candidates=()
+
+  load_favorites_array
+
+  if [[ -n "$FORCED_HACK" ]]; then
+    choice="$FORCED_HACK"
+    FORCED_HACK=""
+    printf '%s' "$choice"
+    return
+  fi
+
+  case "$MODE" in
+    random)
+      candidates=("${HACK_IDS[@]}")
+      choice="$(pick_random_from_array candidates)"
+      ;;
+    sequential)
+      if ((${#HACK_IDS[@]} == 0)); then
+        choice=""
+      else
+        choice="${HACK_IDS[$SEQUENTIAL_INDEX]}"
+        SEQUENTIAL_INDEX=$(( (SEQUENTIAL_INDEX + 1) % ${#HACK_IDS[@]} ))
+      fi
+      ;;
+    favorites)
+      candidates=("${SESSION_FAVORITES[@]}")
+      if ((${#candidates[@]} == 0)); then
+        warn "Modo favorites sin favoritos válidos; fallback a random"
+        candidates=("${HACK_IDS[@]}")
+      fi
+      choice="$(pick_random_from_array candidates)"
+      ;;
+    mixed)
+      if ((${#SESSION_FAVORITES[@]} > 0)) && (( RANDOM % 100 < MIXED_WEIGHT )); then
+        candidates=("${SESSION_FAVORITES[@]}")
+      else
+        candidates=("${HACK_IDS[@]}")
+      fi
+      choice="$(pick_random_from_array candidates)"
+      ;;
+    *)
+      choice="$(pick_random_from_array HACK_IDS)"
+      ;;
+  esac
+
+  if [[ -n "$CURRENT_HACK" && "$choice" == "$CURRENT_HACK" ]]; then
+    if ((${#HACK_IDS[@]} > 1)); then
+      local tries=0
+      while [[ "$choice" == "$CURRENT_HACK" && $tries -lt 10 ]]; do
+        choice="$(pick_random_from_array HACK_IDS)"
+        ((tries++))
+      done
+    fi
+  fi
+
+  printf '%s' "$choice"
+}
+
+validate_run_options() {
+  [[ -n "$SCREEN" ]] || SCREEN="${WIDTH}x${HEIGHT}"
+  [[ "$SCREEN" =~ ^[0-9]+x[0-9]+$ ]] || die "screen inválido: $SCREEN"
+
+  is_int "$DURATION" || die "duration debe ser entero"
+  (( DURATION > 0 )) || die "duration debe ser > 0"
+
+  is_int "$OVERLAY_TIMEOUT" || die "overlay-timeout debe ser entero"
+  (( OVERLAY_TIMEOUT >= 0 )) || die "overlay-timeout debe ser >= 0"
+  is_int "$OVERLAY_WIDTH" || die "overlay-width debe ser entero"
+  is_int "$OVERLAY_HEIGHT" || die "overlay-height debe ser entero"
+  (( OVERLAY_WIDTH > 0 && OVERLAY_HEIGHT > 0 )) || die "overlay-size inválido"
+
+  case "$OVERLAY_POSITION" in
+    cursor|top-left|top-right|bottom-left|bottom-right) ;;
+    *) die "overlay-position inválido" ;;
+  esac
+
+  is_int "$DISPLAY_MIN" || die "display-min inválido"
+  is_int "$DISPLAY_MAX" || die "display-max inválido"
+  (( DISPLAY_MIN <= DISPLAY_MAX )) || die "display-min debe ser <= display-max"
+
+  case "$MODE" in
+    random|sequential|favorites|mixed) ;;
+    *) die "mode inválido: $MODE" ;;
+  esac
+
+  is_int "$MIXED_WEIGHT" || die "mixed-weight debe ser entero"
+  (( MIXED_WEIGHT >= 0 && MIXED_WEIGHT <= 100 )) || die "mixed-weight debe ser 0..100"
+
+  [[ "$CURSOR_MODE" == "visible" || "$CURSOR_MODE" == "hidden" ]] || die "cursor debe ser visible|hidden"
+
+  cmd_exists Xephyr || die "No se encontró Xephyr"
+  cmd_exists xdpyinfo || die "No se encontró xdpyinfo"
+  cmd_exists setsid || die "No se encontró setsid"
+  cmd_exists xev || {
+    if (( KEYBINDS == 1 || MOUSE_CONTROLS == 1 || CLICK_SKIP == 1 )); then
+      die "xev es requerido para controles de entrada"
+    fi
+  }
+
+  [[ -d "$HACKS_DIR" ]] || die "hacks-dir no existe: $HACKS_DIR"
+  [[ -d "$METADATA_DIR" ]] || die "metadata-dir no existe: $METADATA_DIR"
+}
+
+parse_run_args() {
+  local positional_count=0
+
+  while (($#)); do
+    case "$1" in
+      --width)
+        [[ $# -ge 2 ]] || die "--width requiere valor"
+        WIDTH="$2"
+        shift 2
+        ;;
+      --height)
+        [[ $# -ge 2 ]] || die "--height requiere valor"
+        HEIGHT="$2"
+        shift 2
+        ;;
+      --screen)
+        [[ $# -ge 2 ]] || die "--screen requiere valor"
+        SCREEN="$2"
+        shift 2
+        ;;
+      --duration)
+        [[ $# -ge 2 ]] || die "--duration requiere valor"
+        DURATION="$2"
+        shift 2
+        ;;
+      --display)
+        [[ $# -ge 2 ]] || die "--display requiere :N"
+        DISPLAY_FIXED="$2"
+        shift 2
+        ;;
+      --display-min)
+        [[ $# -ge 2 ]] || die "--display-min requiere valor"
+        DISPLAY_MIN="$2"
+        shift 2
+        ;;
+      --display-max)
+        [[ $# -ge 2 ]] || die "--display-max requiere valor"
+        DISPLAY_MAX="$2"
+        shift 2
+        ;;
+      --mode)
+        [[ $# -ge 2 ]] || die "--mode requiere valor"
+        MODE="$2"
+        shift 2
+        ;;
+      --mixed-weight)
+        [[ $# -ge 2 ]] || die "--mixed-weight requiere valor"
+        MIXED_WEIGHT="$2"
+        shift 2
+        ;;
+      --overlay)
+        [[ $# -ge 2 ]] || die "--overlay requiere on|off"
+        OVERLAY="$(to_bool "$2" 2>/dev/null || true)"
+        [[ -n "$OVERLAY" ]] || die "--overlay inválido: $2"
+        shift 2
+        ;;
+      --overlay-tool)
+        [[ $# -ge 2 ]] || die "--overlay-tool requiere valor"
+        OVERLAY_TOOL="$2"
+        shift 2
+        ;;
+      --overlay-timeout)
+        [[ $# -ge 2 ]] || die "--overlay-timeout requiere valor"
+        OVERLAY_TIMEOUT="$2"
+        shift 2
+        ;;
+      --overlay-position)
+        [[ $# -ge 2 ]] || die "--overlay-position requiere valor"
+        OVERLAY_POSITION="$2"
+        shift 2
+        ;;
+      --overlay-bg)
+        [[ $# -ge 2 ]] || die "--overlay-bg requiere valor"
+        OVERLAY_BG="$2"
+        shift 2
+        ;;
+      --overlay-fg)
+        [[ $# -ge 2 ]] || die "--overlay-fg requiere valor"
+        OVERLAY_FG="$2"
+        shift 2
+        ;;
+      --overlay-font)
+        [[ $# -ge 2 ]] || die "--overlay-font requiere valor"
+        OVERLAY_FONT="$2"
+        shift 2
+        ;;
+      --overlay-width)
+        [[ $# -ge 2 ]] || die "--overlay-width requiere valor"
+        OVERLAY_WIDTH="$2"
+        shift 2
+        ;;
+      --overlay-height)
+        [[ $# -ge 2 ]] || die "--overlay-height requiere valor"
+        OVERLAY_HEIGHT="$2"
+        shift 2
+        ;;
+      --overlay-follow-cursor)
+        [[ $# -ge 2 ]] || die "--overlay-follow-cursor requiere on|off"
+        OVERLAY_FOLLOW_CURSOR="$(to_bool "$2" 2>/dev/null || true)"
+        [[ -n "$OVERLAY_FOLLOW_CURSOR" ]] || die "valor inválido: $2"
+        shift 2
+        ;;
+      --title-info)
+        [[ $# -ge 2 ]] || die "--title-info requiere on|off"
+        TITLE_INFO="$(to_bool "$2" 2>/dev/null || true)"
+        [[ -n "$TITLE_INFO" ]] || die "valor inválido: $2"
+        shift 2
+        ;;
+      --keybinds)
+        [[ $# -ge 2 ]] || die "--keybinds requiere on|off"
+        KEYBINDS="$(to_bool "$2" 2>/dev/null || true)"
+        [[ -n "$KEYBINDS" ]] || die "valor inválido: $2"
+        shift 2
+        ;;
+      --mouse-controls)
+        [[ $# -ge 2 ]] || die "--mouse-controls requiere on|off"
+        MOUSE_CONTROLS="$(to_bool "$2" 2>/dev/null || true)"
+        [[ -n "$MOUSE_CONTROLS" ]] || die "valor inválido: $2"
+        shift 2
+        ;;
+      --click-skip)
+        [[ $# -ge 2 ]] || die "--click-skip requiere on|off"
+        CLICK_SKIP="$(to_bool "$2" 2>/dev/null || true)"
+        [[ -n "$CLICK_SKIP" ]] || die "valor inválido: $2"
+        shift 2
+        ;;
+      --cursor)
+        [[ $# -ge 2 ]] || die "--cursor requiere visible|hidden"
+        CURSOR_MODE="$2"
+        shift 2
+        ;;
+      --resizeable)
+        [[ $# -ge 2 ]] || die "--resizeable requiere on|off"
+        RESIZEABLE="$(to_bool "$2" 2>/dev/null || true)"
+        [[ -n "$RESIZEABLE" ]] || die "valor inválido: $2"
+        shift 2
+        ;;
+      --once)
+        RUN_ONCE=1
+        shift
+        ;;
+      --seed)
+        [[ $# -ge 2 ]] || die "--seed requiere valor"
+        SEED="$2"
+        shift 2
+        ;;
+      --hacks-dir)
+        [[ $# -ge 2 ]] || die "--hacks-dir requiere PATH"
+        HACKS_DIR="$2"
+        shift 2
+        ;;
+      --metadata-dir)
+        [[ $# -ge 2 ]] || die "--metadata-dir requiere PATH"
+        METADATA_DIR="$2"
+        shift 2
+        ;;
+      --config-dir)
+        [[ $# -ge 2 ]] || die "--config-dir requiere PATH"
+        CONFIG_DIR="$2"
+        shift 2
+        ;;
+      --cache-dir)
+        [[ $# -ge 2 ]] || die "--cache-dir requiere PATH"
+        CACHE_DIR="$2"
+        shift 2
+        ;;
+      --state-dir)
+        [[ $# -ge 2 ]] || die "--state-dir requiere PATH"
+        STATE_DIR="$2"
+        shift 2
+        ;;
+      --help|-h)
+        usage_main
+        exit 0
+        ;;
+      --)
+        shift
+        EXTRA_XEPHYR_ARGS+=("$@")
+        break
+        ;;
+      *)
+        # Compatibilidad estilo xsie original: width height [extra Xephyr args]
+        if is_int "$1" && (( positional_count == 0 )); then
+          WIDTH="$1"
+          positional_count=1
+          shift
+        elif is_int "$1" && (( positional_count == 1 )); then
+          HEIGHT="$1"
+          positional_count=2
+          shift
+        else
+          EXTRA_XEPHYR_ARGS+=("$1")
+          shift
+        fi
+        ;;
+    esac
+  done
+}
+
+run_cmd() {
+  parse_run_args "$@"
+
+  CONFIG_FILE="${CONFIG_DIR}/config"
+  FAVORITES_FILE="${CONFIG_DIR}/favorites.txt"
+  METADATA_CACHE="${CACHE_DIR}/metadata.tsv"
+
+  ensure_dir "$CONFIG_DIR"
+  ensure_dir "$CACHE_DIR"
+  ensure_dir "$STATE_DIR"
+  ensure_dir "${STATE_DIR}/sessions"
+
+  validate_run_options
+
+  if [[ -n "$SEED" ]]; then
+    is_int "$SEED" || die "--seed debe ser entero"
+    RANDOM="$SEED"
+  fi
+
+  load_catalog
+
+  reserve_display || die "No se encontró DISPLAY libre entre ${DISPLAY_MIN} y ${DISPLAY_MAX}"
+
+  SESSION_ID="$(date +%Y%m%d-%H%M%S)-$$"
+  SESSION_DIR="${STATE_DIR}/sessions/${SESSION_ID}"
+  ensure_dir "$SESSION_DIR"
+  SESSION_FIFO="${SESSION_DIR}/cmd.fifo"
+  SESSION_STATE_FILE="${SESSION_DIR}/state.env"
+  SESSION_LOG_FILE="${SESSION_DIR}/run.log"
+  mkfifo "$SESSION_FIFO"
+
+  if [[ -e "${STATE_DIR}/current" || -L "${STATE_DIR}/current" ]]; then
+    rm -rf "${STATE_DIR}/current"
+  fi
+  ln -s "$SESSION_DIR" "${STATE_DIR}/current"
+
+  # Keep FIFO open to avoid writers blocking when no immediate read.
+  eval "exec ${FIFO_FD}<>\"${SESSION_FIFO}\""
+
+  trap trap_run_cleanup EXIT INT TERM
+
+  log "session=${SESSION_ID} display=${CURRENT_DISPLAY} screen=${SCREEN} mode=${MODE}"
+  save_session_state
+
+  start_xephyr
+
+  while (( RUNNING == 1 )); do
+    NEXT_REQUESTED=0
+    RESTART_XEPHYR=0
+
+    local_next="$(select_next_hack)"
+    [[ -n "$local_next" ]] || die "No hay hack seleccionable"
+
+    PREV_HACK="$CURRENT_HACK"
+    start_hack "$local_next"
+
+    local started_at
+    started_at=$SECONDS
+
+    while (( RUNNING == 1 )); do
+      drain_fifo_commands
+
+      if (( RESTART_XEPHYR == 1 )); then
+        break
+      fi
+      if (( NEXT_REQUESTED == 1 )); then
+        break
+      fi
+      if ! kill -0 "$HACK_PID" 2>/dev/null; then
+        break
+      fi
+
+      if (( PAUSED == 0 )); then
+        if (( SECONDS - started_at >= DURATION )); then
+          break
+        fi
+      fi
+
+      sleep 0.10
+    done
+
+    stop_hack
+
+    if (( RUNNING == 0 )); then
+      break
+    fi
+
+    if (( RESTART_XEPHYR == 1 )); then
+      stop_xephyr
+      start_xephyr
+    fi
+
+    if (( RUN_ONCE == 1 )); then
+      break
+    fi
+  done
+}
+
+dispatch() {
+  # Default behavior: run (same spirit as original xsie).
+  if (($# == 0)); then
+    run_cmd
+    return
+  fi
+
+  local cmd="$1"
+
+  # If first token looks like a run-style arg, assume run implicitly.
+  if [[ "$cmd" == -* ]] || is_int "$cmd" || [[ "$cmd" =~ ^[0-9]+x[0-9]+$ ]]; then
+    run_cmd "$@"
+    return
+  fi
+
+  shift || true
+
+  case "$cmd" in
+    run)
+      run_cmd "$@"
+      ;;
+    list)
+      list_hacks_cmd "$@"
+      ;;
+    info)
+      info_cmd "$@"
+      ;;
+    fav|favorite|favorites)
+      fav_cmd "$@"
+      ;;
+    ctl)
+      ctl_cmd "$@"
+      ;;
+    sessions)
+      sessions_cmd
+      ;;
+    help|-h|--help)
+      usage_main
+      ;;
+    version|--version)
+      printf '%s %s\n' "$SCRIPT_NAME" "$VERSION"
+      ;;
+    *)
+      die "Comando desconocido: $cmd"
+      ;;
+  esac
+}
+
+dispatch "$@"
